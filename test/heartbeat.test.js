@@ -143,3 +143,50 @@ test('la Mac sigue despierta aunque la Windows se apague, para poder reconectars
   client.stop();
   assert.strictEqual(calls.at(-1), 'release');
 });
+
+test('la Mac vuelve a intentar si la Windows acepta la conexion pero nunca termina de conectar', async () => {
+  const net = require('node:net');
+  let connections = 0;
+  const open = [];
+  const mute = net.createServer((socket) => { connections++; open.push(socket); socket.on('error', () => {}); });
+  await new Promise((resolve) => mute.listen(0, '127.0.0.1', resolve));
+  const logs = [];
+  const mac = fakeHelper();
+  const client = createClient({ ...CONFIG, port: mute.address().port }, mac, (m) => logs.push(m), { connectTimeoutMs: 200, retryMs: 50 });
+  mac.say('READY 100 100');
+  await until(() => connections >= 2);
+  assert.ok(logs.some((l) => l.includes('no termino de conectar')));
+  client.stop();
+  open.forEach((s) => s.destroy());
+  mute.close();
+});
+
+test('la Mac vuelve a intentar aunque el sistema nunca avise que la conexion se cerro', async () => {
+  let connections = 0;
+  const silent = secure.createSecureServer('secreto', (socket) => {
+    connections++;
+    socket.on('error', () => {});
+    const send = jsonChannel(socket, (msg) => {
+      if (msg.t === 'hello') send({ t: 'welcome' });
+    });
+  });
+  await new Promise((resolve) => silent.listen(0, '127.0.0.1', resolve));
+  // Simula lo que paso en la Mac: el socket se destruye pero 'close' no llega.
+  const realConnect = secure.connect;
+  secure.connect = (opts) => {
+    const s = realConnect(opts);
+    const emit = s.emit.bind(s);
+    s.emit = (name, ...args) => (name === 'close' ? false : emit(name, ...args));
+    return s;
+  };
+  const mac = fakeHelper();
+  const client = createClient({ ...CONFIG, port: silent.address().port }, mac, quiet, { serverTimeoutMs: 200, retryMs: 50 });
+  try {
+    mac.say('READY 100 100');
+    await until(() => connections >= 3);
+  } finally {
+    secure.connect = realConnect;
+    client.stop();
+    await new Promise((resolve) => silent.close(resolve));
+  }
+});
