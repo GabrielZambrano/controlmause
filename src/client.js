@@ -8,13 +8,14 @@ const { NO_POWER } = require('./mac-power');
  * @param {object} config
  * @param {object} helper  ayudante de Mac (send(linea), eventos 'line')
  */
-function createClient(config, helper, log = console.log, { power = NO_POWER, serverTimeoutMs = 5000, retryMs = 2000 } = {}) {
+function createClient(config, helper, log = console.log, { power = NO_POWER, serverTimeoutMs = 5000, retryMs = 2000, connectTimeoutMs = 8000 } = {}) {
   let screen = null;
   let socket = null;
   let stopped = false;
   let retry = null;
   let welcomed = false;
   let lastSeen = 0;
+  let startedAt = 0;       // cuando empezo el intento de conexion actual
   // Direccion de la Windows: la fija de config.json, o la que anuncia en la red.
   const fixedHost = config.serverHost && config.serverHost !== 'auto' ? config.serverHost : null;
   let found = null;        // { host, port } del ultimo aviso recibido
@@ -27,12 +28,29 @@ function createClient(config, helper, log = console.log, { power = NO_POWER, ser
     log(text);
   };
 
-  const watchdog = setInterval(() => {
-    if (!welcomed || Date.now() - lastSeen <= serverTimeoutMs) return;
-    log('Sin respuesta de la Windows: reconectando...');
+  // Cierra la conexion y programa el siguiente intento. No espera al evento
+  // 'close': si el sistema no lo llegara a emitir (por ejemplo tras un reposo),
+  // la Mac se quedaria sin volver a intentarlo nunca.
+  const drop = (me) => {
+    if (socket === me) socket = null;
     welcomed = false;
-    socket.destroy();
-  }, Math.min(1000, serverTimeoutMs));
+    helper.send('RESET');
+    me.destroy();
+    if (stopped || retry || socket) return;
+    retry = setTimeout(connect, retryMs);
+  };
+
+  const watchdog = setInterval(() => {
+    if (!socket) return;
+    const now = Date.now();
+    if (welcomed && now - lastSeen > serverTimeoutMs) {
+      log('Sin respuesta de la Windows: reconectando...');
+      drop(socket);
+    } else if (!welcomed && now - startedAt > connectTimeoutMs) {
+      problem(`La Windows no termino de conectar en ${current.host}:${current.port}: reintentando...`);
+      drop(socket);
+    }
+  }, Math.min(1000, serverTimeoutMs, connectTimeoutMs));
 
   const toHelper = (msg) => {
     switch (msg.t) {
@@ -44,7 +62,6 @@ function createClient(config, helper, log = console.log, { power = NO_POWER, ser
       case 'enter': power.wakeDisplay(); log('-> recibiendo el control'); break;
       case 'welcome':
         welcomed = true;
-        power.hold();
         lastProblem = '';
         log(`Conectado a la Windows (${current.host}:${current.port}), conexion cifrada.`);
         break;
@@ -62,6 +79,7 @@ function createClient(config, helper, log = console.log, { power = NO_POWER, ser
     }
     const me = secure.connect({ host: current.host, port: current.port, password: config.password });
     socket = me;
+    startedAt = Date.now();
     me.setNoDelay(true);
     const send = jsonChannel(me, (msg) => {
       lastSeen = Date.now();
@@ -80,12 +98,7 @@ function createClient(config, helper, log = console.log, { power = NO_POWER, ser
       }
     });
     me.on('close', () => {
-      if (socket === me) socket = null;
-      welcomed = false;
-      power.release();
-      helper.send('RESET');
-      if (stopped || retry) return;
-      retry = setTimeout(connect, retryMs);
+      if (socket === me) drop(me);
     });
   };
 
@@ -93,6 +106,10 @@ function createClient(config, helper, log = console.log, { power = NO_POWER, ser
     const p = line.split(' ');
     if (p[0] === 'READY' && !screen) {
       screen = { width: Number(p[1]), height: Number(p[2]) };
+      // La Mac no entra en reposo mientras ControlMause corre, aunque la Windows se
+      // apague o reinicie: si se durmiera, sin teclado propio nadie podria despertarla
+      // y no volveria a conectarse sola.
+      power.hold();
       log(`Pantalla de la Mac: ${screen.width}x${screen.height}. ${fixedHost ? `Conectando con ${fixedHost}...` : 'Buscando la Windows en la red...'}`);
       connect();
     } else if (p[0] === 'NOACCESS') {
@@ -109,7 +126,7 @@ function createClient(config, helper, log = console.log, { power = NO_POWER, ser
       log(`Windows encontrada en la red: ${host}:${port}.`);
       // Si estamos conectados a otra direccion que no responde, cambiamos ya.
       if (screen && !welcomed) {
-        if (socket) socket.destroy();
+        if (socket) drop(socket);
         else { clearTimeout(retry); connect(); }
       }
     },
