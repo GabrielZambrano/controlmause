@@ -1,4 +1,4 @@
-// Cliente: se ejecuta en la Mac. Recibe el raton y el teclado de la Windows.
+// Cliente: se ejecuta en la Mac o Linux/X11. Recibe el raton y el teclado de la Windows.
 const os = require('node:os');
 const { jsonChannel } = require('./lines');
 const secure = require('./secure');
@@ -6,9 +6,12 @@ const { NO_POWER } = require('./mac-power');
 
 /**
  * @param {object} config
- * @param {object} helper  ayudante de Mac (send(linea), eventos 'line')
+ * @param {object} helper  ayudante local (send(linea), eventos 'line')
  */
-function createClient(config, helper, log = console.log, { power = NO_POWER, serverTimeoutMs = 5000, retryMs = 2000, connectTimeoutMs = 8000 } = {}) {
+function createClient(config, helper, log = console.log, { linux = false, power = NO_POWER, serverTimeoutMs = 5000, retryMs = 2000, connectTimeoutMs = 8000 } = {}) {
+  const command = linux && require('./linux').linuxCommand;
+  const machine = linux ? 'Linux' : 'la Mac';
+  let controlling = false;
   let screen = null;
   let socket = null;
   let stopped = false;
@@ -34,6 +37,7 @@ function createClient(config, helper, log = console.log, { power = NO_POWER, ser
   const drop = (me) => {
     if (socket === me) socket = null;
     welcomed = false;
+    controlling = false;
     helper.send('RESET');
     me.destroy();
     if (stopped || retry || socket) return;
@@ -53,6 +57,16 @@ function createClient(config, helper, log = console.log, { power = NO_POWER, ser
   }, Math.min(1000, serverTimeoutMs, connectTimeoutMs));
 
   const toHelper = (msg) => {
+    if (linux) {
+      if (!welcomed && msg.t !== 'welcome') return;
+      if (msg.t === 'enter') controlling = true;
+      else if (msg.t === 'leave') controlling = false;
+      else if (msg.t !== 'welcome') {
+        const line = controlling && command(msg);
+        if (line) helper.send(line);
+        return;
+      }
+    }
     switch (msg.t) {
       case 'move': helper.send(`MOVE ${msg.x} ${msg.y}`); break;
       case 'btn': helper.send(`BTN ${msg.b} ${msg.d ? 'D' : 'U'}`); break;
@@ -82,6 +96,7 @@ function createClient(config, helper, log = console.log, { power = NO_POWER, ser
     startedAt = Date.now();
     me.setNoDelay(true);
     const send = jsonChannel(me, (msg) => {
+      if (linux && (socket !== me || stopped || !msg || typeof msg !== 'object')) return;
       lastSeen = Date.now();
       if (msg.t === 'ping') send({ t: 'pong' });
       else toHelper(msg);
@@ -110,7 +125,7 @@ function createClient(config, helper, log = console.log, { power = NO_POWER, ser
       // apague o reinicie: si se durmiera, sin teclado propio nadie podria despertarla
       // y no volveria a conectarse sola.
       power.hold();
-      log(`Pantalla de la Mac: ${screen.width}x${screen.height}. ${fixedHost ? `Conectando con ${fixedHost}...` : 'Buscando la Windows en la red...'}`);
+      log(`Pantalla de ${machine}: ${screen.width}x${screen.height}. ${fixedHost ? `Conectando con ${fixedHost}...` : 'Buscando la Windows en la red...'}`);
       connect();
     } else if (p[0] === 'NOACCESS') {
       log(`Falta el permiso de Accesibilidad: activalo en Ajustes del Sistema > Privacidad y seguridad > Accesibilidad (en segundo plano es para "node": ${process.execPath}).`);
@@ -147,20 +162,34 @@ if (require.main === module) {
   const { startHelper } = require('./helper');
   const config = loadConfig();
   const { waitForLock } = require('./single-instance');
+  const linux = process.platform === 'linux';
+  const kind = linux ? 'linux' : 'mac';
+  const machine = linux ? 'Linux' : 'Mac';
   let running = null;
+  let stopping = false;
   const stop = () => {
+    stopping = true;
     if (running) { running.client.stop(); running.helper.stop(); }
     setTimeout(() => process.exit(0), 200);
   };
   process.on('SIGINT', stop);
   process.on('SIGTERM', stop);
-  waitForLock(config.port + 1, { onBusy: () => console.log('Ya hay otro ControlMause abierto en esta Mac: este espera a que se cierre.') })
+  waitForLock(config.port + 1, { onBusy: () => console.log(`Ya hay otro ControlMause abierto en esta ${machine}: este espera a que se cierre.`) })
     .then(() => {
-      const helper = startHelper('mac');
-      helper.on('exit', (code) => { console.log(`El ayudante de Mac termino (codigo ${code}).`); process.exit(1); });
+      if (linux && stopping) return;
+      const helper = startHelper(kind);
+      if (linux) helper.on('error', (err) => {
+        console.error(`No se pudo ejecutar el ayudante Linux con python3: ${err.message}`);
+        process.exit(1);
+      });
+      helper.on('exit', (code) => {
+        if (linux && stopping) return;
+        console.log(`El ayudante de ${machine} termino (codigo ${code}).`);
+        process.exit(1);
+      });
       const { createPower } = require('./mac-power');
-      const power = createPower({ keepAwake: config.keepMacAwake !== false });
-      const client = createClient(config, helper, console.log, { power });
+      const power = linux ? NO_POWER : createPower({ keepAwake: config.keepMacAwake !== false });
+      const client = createClient(config, helper, console.log, { power, linux });
       const { createFinder } = require('./discovery');
       createFinder({ password: config.password, discoveryPort: config.discoveryPort, onFound: client.found, log: console.log });
       running = { helper, client };
