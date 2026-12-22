@@ -15,6 +15,9 @@ function commandFor(kind) {
   if (kind === 'mac') {
     return ['osascript', ['-l', 'JavaScript', path.join(HELPERS, 'mac-inject.js')]];
   }
+  if (kind === 'linux') {
+    return ['python3', ['-B', path.join(HELPERS, 'linux_inject.py')]];
+  }
   throw new Error(`Ayudante desconocido: ${kind}`);
 }
 
@@ -35,10 +38,13 @@ function startHelper(kind) {
     helper.send('QUIT');
     child.stdin.end();
   };
+  if (kind === 'linux') child.stdin.on('error', (err) => {
+    if (err.code !== 'EPIPE') helper.emit('error', err);
+  });
   onLines(child.stdout, (line) => helper.emit('line', line));
   child.on('exit', (code) => helper.emit('exit', code));
   child.on('error', (err) => helper.emit('error', err));
   return helper;
 }
 
-module.exports = { startHelper };
+module.exports = { startHelper, commandFor };

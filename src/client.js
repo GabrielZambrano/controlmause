@@ -1,4 +1,4 @@
-// Cliente: se ejecuta en la Mac. Recibe el raton y el teclado de la Windows.
+// Cliente: se ejecuta en la Mac o Linux/X11. Recibe el raton y el teclado de la Windows.
 const os = require('node:os');
 const { jsonChannel } = require('./lines');
 const secure = require('./secure');
@@ -6,15 +6,19 @@ const { NO_POWER } = require('./mac-power');
 
 /**
  * @param {object} config
- * @param {object} helper  ayudante de Mac (send(linea), eventos 'line')
+ * @param {object} helper  ayudante local (send(linea), eventos 'line')
  */
-function createClient(config, helper, log = console.log, { power = NO_POWER, serverTimeoutMs = 5000, retryMs = 2000 } = {}) {
+function createClient(config, helper, log = console.log, { linux = false, power = NO_POWER, serverTimeoutMs = 5000, retryMs = 2000, connectTimeoutMs = 8000 } = {}) {
+  const command = linux && require('./linux').linuxCommand;
+  const machine = linux ? 'Linux' : 'la Mac';
+  let controlling = false;
   let screen = null;
   let socket = null;
   let stopped = false;
   let retry = null;
   let welcomed = false;
   let lastSeen = 0;
+  let startedAt = 0;       // cuando empezo el intento de conexion actual
   // Direccion de la Windows: la fija de config.json, o la que anuncia en la red.
   const fixedHost = config.serverHost && config.serverHost !== 'auto' ? config.serverHost : null;
   let found = null;        // { host, port } del ultimo aviso recibido
@@ -27,14 +31,42 @@ function createClient(config, helper, log = console.log, { power = NO_POWER, ser
     log(text);
   };
 
-  const watchdog = setInterval(() => {
-    if (!welcomed || Date.now() - lastSeen <= serverTimeoutMs) return;
-    log('Sin respuesta de la Windows: reconectando...');
+  // Cierra la conexion y programa el siguiente intento. No espera al evento
+  // 'close': si el sistema no lo llegara a emitir (por ejemplo tras un reposo),
+  // la Mac se quedaria sin volver a intentarlo nunca.
+  const drop = (me) => {
+    if (socket === me) socket = null;
     welcomed = false;
-    socket.destroy();
-  }, Math.min(1000, serverTimeoutMs));
+    controlling = false;
+    helper.send('RESET');
+    me.destroy();
+    if (stopped || retry || socket) return;
+    retry = setTimeout(connect, retryMs);
+  };
+
+  const watchdog = setInterval(() => {
+    if (!socket) return;
+    const now = Date.now();
+    if (welcomed && now - lastSeen > serverTimeoutMs) {
+      log('Sin respuesta de la Windows: reconectando...');
+      drop(socket);
+    } else if (!welcomed && now - startedAt > connectTimeoutMs) {
+      problem(`La Windows no termino de conectar en ${current.host}:${current.port}: reintentando...`);
+      drop(socket);
+    }
+  }, Math.min(1000, serverTimeoutMs, connectTimeoutMs));
 
   const toHelper = (msg) => {
+    if (linux) {
+      if (!welcomed && msg.t !== 'welcome') return;
+      if (msg.t === 'enter') controlling = true;
+      else if (msg.t === 'leave') controlling = false;
+      else if (msg.t !== 'welcome') {
+        const line = controlling && command(msg);
+        if (line) helper.send(line);
+        return;
+      }
+    }
     switch (msg.t) {
       case 'move': helper.send(`MOVE ${msg.x} ${msg.y}`); break;
       case 'btn': helper.send(`BTN ${msg.b} ${msg.d ? 'D' : 'U'}`); break;
@@ -44,7 +76,6 @@ function createClient(config, helper, log = console.log, { power = NO_POWER, ser
       case 'enter': power.wakeDisplay(); log('-> recibiendo el control'); break;
       case 'welcome':
         welcomed = true;
-        power.hold();
         lastProblem = '';
         log(`Conectado a la Windows (${current.host}:${current.port}), conexion cifrada.`);
         break;
@@ -62,8 +93,10 @@ function createClient(config, helper, log = console.log, { power = NO_POWER, ser
     }
     const me = secure.connect({ host: current.host, port: current.port, password: config.password });
     socket = me;
+    startedAt = Date.now();
     me.setNoDelay(true);
     const send = jsonChannel(me, (msg) => {
+      if (linux && (socket !== me || stopped || !msg || typeof msg !== 'object')) return;
       lastSeen = Date.now();
       if (msg.t === 'ping') send({ t: 'pong' });
       else toHelper(msg);
@@ -80,12 +113,7 @@ function createClient(config, helper, log = console.log, { power = NO_POWER, ser
       }
     });
     me.on('close', () => {
-      if (socket === me) socket = null;
-      welcomed = false;
-      power.release();
-      helper.send('RESET');
-      if (stopped || retry) return;
-      retry = setTimeout(connect, retryMs);
+      if (socket === me) drop(me);
     });
   };
 
@@ -93,7 +121,11 @@ function createClient(config, helper, log = console.log, { power = NO_POWER, ser
     const p = line.split(' ');
     if (p[0] === 'READY' && !screen) {
       screen = { width: Number(p[1]), height: Number(p[2]) };
-      log(`Pantalla de la Mac: ${screen.width}x${screen.height}. ${fixedHost ? `Conectando con ${fixedHost}...` : 'Buscando la Windows en la red...'}`);
+      // La Mac no entra en reposo mientras ControlMause corre, aunque la Windows se
+      // apague o reinicie: si se durmiera, sin teclado propio nadie podria despertarla
+      // y no volveria a conectarse sola.
+      power.hold();
+      log(`Pantalla de ${machine}: ${screen.width}x${screen.height}. ${fixedHost ? `Conectando con ${fixedHost}...` : 'Buscando la Windows en la red...'}`);
       connect();
     } else if (p[0] === 'NOACCESS') {
       log(`Falta el permiso de Accesibilidad: activalo en Ajustes del Sistema > Privacidad y seguridad > Accesibilidad (en segundo plano es para "node": ${process.execPath}).`);
@@ -109,7 +141,7 @@ function createClient(config, helper, log = console.log, { power = NO_POWER, ser
       log(`Windows encontrada en la red: ${host}:${port}.`);
       // Si estamos conectados a otra direccion que no responde, cambiamos ya.
       if (screen && !welcomed) {
-        if (socket) socket.destroy();
+        if (socket) drop(socket);
         else { clearTimeout(retry); connect(); }
       }
     },
@@ -130,20 +162,34 @@ if (require.main === module) {
   const { startHelper } = require('./helper');
   const config = loadConfig();
   const { waitForLock } = require('./single-instance');
+  const linux = process.platform === 'linux';
+  const kind = linux ? 'linux' : 'mac';
+  const machine = linux ? 'Linux' : 'Mac';
   let running = null;
+  let stopping = false;
   const stop = () => {
+    stopping = true;
     if (running) { running.client.stop(); running.helper.stop(); }
     setTimeout(() => process.exit(0), 200);
   };
   process.on('SIGINT', stop);
   process.on('SIGTERM', stop);
-  waitForLock(config.port + 1, { onBusy: () => console.log('Ya hay otro ControlMause abierto en esta Mac: este espera a que se cierre.') })
+  waitForLock(config.port + 1, { onBusy: () => console.log(`Ya hay otro ControlMause abierto en esta ${machine}: este espera a que se cierre.`) })
     .then(() => {
-      const helper = startHelper('mac');
-      helper.on('exit', (code) => { console.log(`El ayudante de Mac termino (codigo ${code}).`); process.exit(1); });
+      if (linux && stopping) return;
+      const helper = startHelper(kind);
+      if (linux) helper.on('error', (err) => {
+        console.error(`No se pudo ejecutar el ayudante Linux con python3: ${err.message}`);
+        process.exit(1);
+      });
+      helper.on('exit', (code) => {
+        if (linux && stopping) return;
+        console.log(`El ayudante de ${machine} termino (codigo ${code}).`);
+        process.exit(1);
+      });
       const { createPower } = require('./mac-power');
-      const power = createPower({ keepAwake: config.keepMacAwake !== false });
-      const client = createClient(config, helper, console.log, { power });
+      const power = linux ? NO_POWER : createPower({ keepAwake: config.keepMacAwake !== false });
+      const client = createClient(config, helper, console.log, { power, linux });
       const { createFinder } = require('./discovery');
       createFinder({ password: config.password, discoveryPort: config.discoveryPort, onFound: client.found, log: console.log });
       running = { helper, client };
